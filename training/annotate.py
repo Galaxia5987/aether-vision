@@ -15,9 +15,11 @@ trained on your classes it is usually a better annotator for new sessions:
 ``review`` is a label editor in the browser. It shows the least confident auto-labels
 first, then images nobody has labeled, so it also works for labeling by hand without
 ``label``. Draw boxes by dragging, click a box to select it, drag to move, drag its corners
-to resize; 1-9 pick the class, Delete removes the selected box, ctrl+z undoes. → / k keep
-(marks the image reviewed; an image kept without boxes is a negative), ← back, x reject
-(moves the image to data/rejected), c clears all boxes. Edits are saved immediately.
+to resize; 1-9 pick the class, Delete removes the selected box, ctrl+z / ctrl+y undo and
+redo. → / k / Enter keep (marks the image reviewed; an image kept without boxes is a
+negative), ← back, n skip, p copies the previous image's boxes, x rejects (moves the image
+to data/rejected), c clears all boxes, h hides them, ? lists every shortcut. The sidebar
+shows review progress and box counts per class. Edits are saved immediately.
 
 ``pack`` splits train/val by chunks of consecutive frames (neighbouring frames are
 near-identical, so a per-frame split leaks training images into validation) and writes a
@@ -146,73 +148,177 @@ def label(args: argparse.Namespace) -> None:
 # --- review ----------------------------------------------------------------------------------
 
 PAGE = """<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Review labels</title>
 <style>
-  body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 16px; }
-  canvas { border: 1px solid #333; cursor: crosshair; display: block; }
-  button { font-size: 15px; padding: 6px 14px; margin: 0 6px 6px 0; }
-  #caption { font-family: monospace; margin: 8px 0; }
-  #classes span { display: inline-block; padding: 3px 10px; margin: 0 6px 6px 0;
-                  border: 2px solid transparent; border-radius: 4px; cursor: pointer; }
-  #classes span.on { border-color: #fff; }
-  .warn { color: #fb0; } .help { color: #888; font-size: 14px; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: system-ui, sans-serif; background: #0d0d0d; color: #eee;
+         display: flex; overflow: hidden; font-size: 14px; }
+  aside { width: 270px; flex: none; background: #171717; border-right: 1px solid #2a2a2a;
+          padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #top { padding: 6px 12px; font-family: monospace; background: #171717;
+         border-bottom: 1px solid #2a2a2a; display: flex; gap: 12px; align-items: center;
+         white-space: nowrap; overflow: hidden; }
+  #path { overflow: hidden; text-overflow: ellipsis; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+           position: relative; background: #000; }
+  canvas { cursor: crosshair; display: block; }
+  h3 { margin: 0 0 6px; font-size: 11px; color: #888; text-transform: uppercase;
+       letter-spacing: .06em; }
+  button { font-size: 14px; padding: 7px 10px; border: 1px solid #444; border-radius: 6px;
+           background: #262626; color: #eee; cursor: pointer; text-align: left; }
+  button:hover { background: #333; }
+  button kbd { float: right; opacity: .55; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .grid .wide { grid-column: span 2; }
+  #keep { background: #1f7a3a; border-color: #1f7a3a; font-weight: 600; }
+  #keep:hover { background: #259146; }
+  #reject { background: #6e2222; border-color: #8a2a2a; }
+  .big { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .bar { height: 8px; background: #2a2a2a; border-radius: 4px; overflow: hidden; margin: 4px 0; }
+  .bar div { height: 100%; background: #1f9a4a; transition: width .3s; }
+  .stat { display: flex; justify-content: space-between; color: #bbb; font-family: monospace; }
+  #classes div { padding: 5px 8px; margin-bottom: 4px; border: 2px solid transparent;
+                 border-radius: 4px; cursor: pointer; display: flex;
+                 justify-content: space-between; }
+  #classes div.on { border-color: #fff; }
+  #classes small { color: #aaa; font-family: monospace; }
+  select, input[type=number] { background: #262626; color: #eee; border: 1px solid #444;
+           border-radius: 4px; padding: 4px; width: 100%; }
+  label { display: block; margin: 4px 0; color: #ccc; }
+  .warn { color: #fb0; } .ok { color: #6d6; } .muted { color: #888; }
+  #toast { position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+           background: #000c; padding: 6px 14px; border-radius: 6px; font-family: monospace;
+           opacity: 0; transition: opacity .5s; pointer-events: none; }
+  #toast.on { opacity: 1; transition: none; }
+  #help { position: fixed; inset: 0; background: #000b; display: none; align-items: center;
+          justify-content: center; z-index: 10; }
+  #help.on { display: flex; }
+  #help table { background: #1c1c1c; padding: 16px 24px; border-radius: 8px;
+                border-collapse: separate; border-spacing: 14px 4px; }
+  #help td:first-child { font-family: monospace; color: #fc6; text-align: right; }
 </style>
-<div id="caption"></div>
-<div id="classes"></div>
-<canvas id="canvas"></canvas>
-<p>
-  <button onclick="go(-1)">← Back</button>
-  <button onclick="keep()">Keep → (k)</button>
-  <button onclick="undo()">Undo (ctrl+z)</button>
-  <button onclick="clearBoxes()">Clear boxes (c)</button>
-  <button onclick="reject()" style="background:#a33;color:#fff">Reject image (x)</button>
-  <label><input type="checkbox" id="unreviewed" checked onchange="load()"> unreviewed only</label>
-</p>
-<p class="help">
-  Drag on the image to draw a box of the selected class. Click a box to select it, drag it to
-  move, drag its corners to resize. 1-9 pick the class (and change the selected box's class),
-  Delete removes the selected box, Esc deselects. Edits save immediately; Keep also marks the
-  image reviewed.
-</p>
+<aside>
+  <div>
+    <h3>Progress</h3>
+    <div><span class="big" id="done">0</span> <span class="muted">/ <span id="total">0</span>
+      reviewed</span></div>
+    <div class="bar"><div id="donebar" style="width:0"></div></div>
+    <div class="stat"><span>labeled, to review</span><span id="pending">0</span></div>
+    <div class="stat"><span>unlabeled</span><span id="unlabeled">0</span></div>
+    <div class="stat"><span>negatives (no boxes)</span><span id="negatives">0</span></div>
+    <div class="stat"><span>reviewed this visit</span><span id="visit">0</span></div>
+  </div>
+  <div>
+    <h3>Classes <span class="muted">(1-9) · boxes</span></h3>
+    <div id="classes"></div>
+  </div>
+  <div class="grid">
+    <button id="keep" class="wide" onclick="keep()">Keep → <kbd>→ / k</kbd></button>
+    <button onclick="go(-1)">← Back <kbd>←</kbd></button>
+    <button onclick="go(1)">Skip <kbd>n</kbd></button>
+    <button onclick="undo()">Undo <kbd>^Z</kbd></button>
+    <button onclick="redo()">Redo <kbd>^Y</kbd></button>
+    <button onclick="pastePrev()">Copy prev <kbd>p</kbd></button>
+    <button onclick="clearBoxes()">Clear <kbd>c</kbd></button>
+    <button onclick="toggleBoxes()">Hide boxes <kbd>h</kbd></button>
+    <button onclick="jump()">Go to # <kbd>g</kbd></button>
+    <button id="reject" class="wide" onclick="reject()">Reject image <kbd>x</kbd></button>
+  </div>
+  <div>
+    <h3>Filter</h3>
+    <label><input type="checkbox" id="unreviewed" checked onchange="load()"> unreviewed only</label>
+    <select id="session" onchange="load()"><option value="">all sessions</option></select>
+  </div>
+  <div class="muted">Press <b>?</b> for all shortcuts.</div>
+</aside>
+<main>
+  <div id="top"><span id="pos"></span><span id="path"></span><span id="state"></span></div>
+  <div id="stage"><canvas id="canvas"></canvas><div id="toast"></div></div>
+</main>
+<div id="help" onclick="this.classList.remove('on')"><table>
+  <tr><td>drag</td><td>draw a box of the selected class</td></tr>
+  <tr><td>click / drag box</td><td>select / move it; drag a corner to resize</td></tr>
+  <tr><td>1-9</td><td>pick class (and set the selected box's class)</td></tr>
+  <tr><td>→ k Enter</td><td>keep: mark reviewed and go to the next image</td></tr>
+  <tr><td>← / n</td><td>previous / next without marking reviewed</td></tr>
+  <tr><td>p</td><td>copy the boxes of the previous image</td></tr>
+  <tr><td>Tab / Shift+Tab</td><td>select next / previous box</td></tr>
+  <tr><td>Shift+arrows</td><td>nudge the selected box (Alt: resize)</td></tr>
+  <tr><td>Delete</td><td>remove the selected box</td></tr>
+  <tr><td>c</td><td>clear all boxes</td></tr>
+  <tr><td>x</td><td>reject the image (moved to data/rejected)</td></tr>
+  <tr><td>ctrl+z / ctrl+y</td><td>undo / redo</td></tr>
+  <tr><td>h</td><td>hide / show boxes</td></tr>
+  <tr><td>g</td><td>go to image number</td></tr>
+  <tr><td>Esc</td><td>deselect, close this help</td></tr>
+</table></div>
 <script>
 const COLORS = ['#ffc800', '#0078ff', '#50dc50', '#dc50dc', '#ff5050', '#50dcdc', '#ff9a3c'];
-const HANDLE = 8;  // px around a corner that grabs it
-const canvas = document.getElementById('canvas'), ctx = canvas.getContext('2d');
-let names = [], items = [], i = 0, rows = [], sel = -1, cls = 0, undoStack = [], drag = null;
-const img = new Image();
+const HANDLE = 9;  // px around a corner that grabs it
+const $ = (id) => document.getElementById(id);
+const canvas = $('canvas'), ctx = canvas.getContext('2d');
+let names = [], items = [], i = 0, rows = [], sel = -1, cls = 0, drag = null, hover = null;
+let undoStack = [], redoStack = [], prevRows = [], hidden = false, visit = 0, toastTimer = 0;
+const img = new Image(), prefetch = new Image();
 img.onload = () => { fit(); paint(); };
 
 async function api(url, options) { return (await fetch(url, options)).json(); }
-const q = () => 'path=' + encodeURIComponent(items[i].path);
+const q = (k = i) => 'path=' + encodeURIComponent(items[k].path);
+function toast(text) {
+  const t = $('toast'); t.textContent = text; t.classList.add('on');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 900);
+}
 
 async function load() {
   names = await api('/api/classes');
-  const only = document.getElementById('unreviewed').checked;
-  items = await api('/api/items?unreviewed=' + only);
-  i = 0; pickClass(0); open();
+  const sessions = await api('/api/sessions'), select = $('session'), cur = select.value;
+  select.innerHTML = '<option value="">all sessions</option>' +
+    sessions.map((s) => `<option${s === cur ? ' selected' : ''}>${s}</option>`).join('');
+  const only = $('unreviewed').checked;
+  items = await api(`/api/items?unreviewed=${only}&session=${encodeURIComponent(select.value)}`);
+  i = 0; pickClass(cls < names.length ? cls : 0); open(); stats();
+}
+async function stats() {
+  const s = await api('/api/stats');
+  $('done').textContent = s.reviewed; $('total').textContent = s.total;
+  $('donebar').style.width = (s.total ? (100 * s.reviewed) / s.total : 0) + '%';
+  $('pending').textContent = s.pending; $('unlabeled').textContent = s.unlabeled;
+  $('negatives').textContent = s.negatives; $('visit').textContent = visit;
+  document.querySelectorAll('#classes small').forEach((el, k) => el.textContent = s.boxes[k] ?? 0);
 }
 async function open() {
-  const cap = document.getElementById('caption');
-  if (!items.length) { cap.textContent = 'Nothing to review.'; canvas.width = 0; return; }
+  if (!items.length) {
+    $('pos').textContent = ''; $('state').innerHTML = '';
+    $('path').textContent = 'Nothing to review 🎉';
+    canvas.width = 0; return;
+  }
   i = Math.max(0, Math.min(i, items.length - 1));
   const data = await api('/api/labels?' + q());
-  rows = data.rows; sel = -1; undoStack = [];
+  rows = data.rows; sel = -1; undoStack = []; redoStack = [];
   img.src = '/api/raw?' + q();
+  if (i + 1 < items.length) prefetch.src = '/api/raw?' + q(i + 1);
   caption();
 }
 function caption() {
   const it = items[i];
+  $('pos').textContent = `${i + 1}/${items.length}`;
+  $('path').textContent = it.path;
   const warn = it.uncertain ? ' <span class="warn">⚠ uncertain</span>' : '';
-  const state = it.reviewed ? '  ✓ reviewed' : it.labeled ? '' : '  (no labels yet)';
-  document.getElementById('caption').innerHTML =
-    `${i + 1}/${items.length}  ${it.path}  boxes: ${rows.length}${state}${warn}`;
+  const state = it.reviewed ? '<span class="ok">✓ reviewed</span>'
+    : it.labeled ? '<span class="muted">labeled, not reviewed</span>'
+    : '<span class="muted">no labels yet</span>';
+  $('state').innerHTML = `boxes ${rows.length} · ${state}${warn}`;
 }
 function pickClass(c) {
   if (c >= names.length) return;
   cls = c;
-  document.getElementById('classes').innerHTML = names.map((n, k) =>
-    `<span class="${k === cls ? 'on' : ''}" style="background:${COLORS[k % COLORS.length]}33"
-       onclick="setClass(${k})">${k + 1} ${n}</span>`).join('');
+  $('classes').innerHTML = names.map((n, k) =>
+    `<div class="${k === cls ? 'on' : ''}" style="background:${COLORS[k % COLORS.length]}33"
+       onclick="setClass(${k})"><span>${k + 1} ${n}</span><small></small></div>`).join('');
+  statsSoon();
 }
 function setClass(c) {
   pickClass(c);
@@ -221,25 +327,35 @@ function setClass(c) {
 }
 
 function fit() {
-  const s = Math.min((innerWidth - 40) / img.width, (innerHeight * 0.72) / img.height, 2);
+  const stage = $('stage');
+  const s = Math.min((stage.clientWidth - 8) / img.width, (stage.clientHeight - 8) / img.height);
   canvas.width = Math.round(img.width * s); canvas.height = Math.round(img.height * s);
 }
 function paint() {
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  if (!img.width || !canvas.width) return;
   const W = canvas.width, H = canvas.height;
-  rows.forEach((r, k) => {
+  ctx.drawImage(img, 0, 0, W, H);
+  if (!hidden) rows.forEach((r, k) => {
     const color = COLORS[r.c % COLORS.length];
-    ctx.lineWidth = k === sel ? 3 : 2; ctx.strokeStyle = color;
-    ctx.strokeRect(r.x1 * W, r.y1 * H, (r.x2 - r.x1) * W, (r.y2 - r.y1) * H);
+    const box = [r.x1 * W, r.y1 * H, (r.x2 - r.x1) * W, (r.y2 - r.y1) * H];
+    if (k === sel) { ctx.fillStyle = color + '22'; ctx.fillRect(...box); }
+    ctx.lineWidth = k === sel ? 3 : 2; ctx.strokeStyle = color; ctx.strokeRect(...box);
     const text = (names[r.c] ?? r.c) + (r.conf < 1 ? ' ' + r.conf.toFixed(2) : '');
-    ctx.font = '13px sans-serif'; ctx.fillStyle = color;
-    ctx.fillText(text, r.x1 * W + 2, Math.max(12, r.y1 * H - 4));
-    if (k === sel) for (const [x, y] of corners(r)) ctx.fillRect(x * W - 4, y * H - 4, 8, 8);
+    ctx.font = '14px sans-serif';
+    const tw = ctx.measureText(text).width, ty = Math.max(16, r.y1 * H - 2);
+    ctx.fillStyle = '#000a'; ctx.fillRect(r.x1 * W, ty - 14, tw + 6, 17);
+    ctx.fillStyle = color; ctx.fillText(text, r.x1 * W + 3, ty - 1);
+    if (k === sel) for (const [x, y] of corners(r)) ctx.fillRect(x * W - 5, y * H - 5, 10, 10);
   });
   if (drag && drag.mode === 'draw') {
     ctx.setLineDash([5, 4]); ctx.strokeStyle = COLORS[cls % COLORS.length]; ctx.lineWidth = 2;
     ctx.strokeRect(drag.x0 * W, drag.y0 * H, (drag.x - drag.x0) * W, (drag.y - drag.y0) * H);
     ctx.setLineDash([]);
+  }
+  if (hover && (!drag || drag.mode === 'draw')) {  // crosshair guides for precise corners
+    ctx.strokeStyle = '#ffffff70'; ctx.lineWidth = 1; ctx.beginPath();
+    ctx.moveTo(hover[0] * W + 0.5, 0); ctx.lineTo(hover[0] * W + 0.5, H);
+    ctx.moveTo(0, hover[1] * H + 0.5); ctx.lineTo(W, hover[1] * H + 0.5); ctx.stroke();
   }
 }
 const corners = (r) => [[r.x1, r.y1], [r.x2, r.y1], [r.x1, r.y2], [r.x2, r.y2]];
@@ -249,18 +365,24 @@ function point(e) {
   return [clamp((e.clientX - b.left) / b.width), clamp((e.clientY - b.top) / b.height)];
 }
 function snapshot() {
-  undoStack.push(JSON.stringify(rows));
+  undoStack.push(JSON.stringify(rows)); redoStack = [];
   if (undoStack.length > 100) undoStack.shift();
 }
 function undo() {
   if (!undoStack.length) return;
+  redoStack.push(JSON.stringify(rows));
   rows = JSON.parse(undoStack.pop()); sel = -1; save(); paint();
+}
+function redo() {
+  if (!redoStack.length) return;
+  undoStack.push(JSON.stringify(rows));
+  rows = JSON.parse(redoStack.pop()); sel = -1; save(); paint();
 }
 
 canvas.onmousedown = (e) => {
-  if (!items.length) return;
+  if (!items.length || e.button !== 0) return;
   const [x, y] = point(e), W = canvas.width, H = canvas.height;
-  if (sel >= 0) {  // a corner of the selected box: resize, anchored at the opposite corner
+  if (sel >= 0 && !hidden) {  // a corner of the selected box: resize, anchored at the opposite one
     const r = rows[sel];
     const k = corners(r).findIndex(([cx, cy]) =>
       Math.abs(cx - x) * W <= HANDLE && Math.abs(cy - y) * H <= HANDLE);
@@ -270,7 +392,7 @@ canvas.onmousedown = (e) => {
       return;
     }
   }
-  const hits = rows.map((r, k) => [(r.x2 - r.x1) * (r.y2 - r.y1), k])
+  const hits = hidden ? [] : rows.map((r, k) => [(r.x2 - r.x1) * (r.y2 - r.y1), k])
     .filter(([, k]) => x >= rows[k].x1 && x <= rows[k].x2 && y >= rows[k].y1 && y <= rows[k].y2)
     .sort((a, b) => a[0] - b[0]);
   if (hits.length) {  // the smallest box under the cursor: select and move
@@ -281,9 +403,14 @@ canvas.onmousedown = (e) => {
   }
   paint();
 };
+canvas.onmouseleave = () => { hover = null; paint(); };
 window.onmousemove = (e) => {
-  if (!drag) return;
   const [x, y] = point(e);
+  const b = canvas.getBoundingClientRect();
+  const inside = e.clientX >= b.left && e.clientX <= b.right &&
+                 e.clientY >= b.top && e.clientY <= b.bottom;
+  hover = inside ? [x, y] : null;
+  if (!drag) { if (inside) paint(); return; }
   if (drag.mode === 'draw') { drag.x = x; drag.y = y; }
   else if (drag.mode === 'resize') {
     Object.assign(rows[sel], { x1: Math.min(x, drag.ax), x2: Math.max(x, drag.ax),
@@ -314,35 +441,89 @@ window.onmouseup = () => {
   paint();
 };
 
+let statsTimer = 0;
+function statsSoon() { clearTimeout(statsTimer); statsTimer = setTimeout(stats, 400); }
 async function save() {
   const r = await api('/api/labels?' + q(), {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rows) });
-  Object.assign(items[i], r); caption();
+  Object.assign(items[i], r); caption(); statsSoon();
 }
-function go(d) { i += d; open(); }
+const plural = (n) => `${n} box${n === 1 ? '' : 'es'}`;
+function leave() { if (items.length) prevRows = JSON.parse(JSON.stringify(rows)); }
+function go(d) { if (!items.length) return; leave(); i += d; open(); }
 async function keep() {
   if (!items.length) return;
+  const was = items[i].reviewed;
   Object.assign(items[i], await api('/api/keep?' + q(), { method: 'POST' }));
-  i += 1; open();
+  if (!was) visit += 1;
+  toast(rows.length ? `kept, ${plural(rows.length)}` : 'kept as negative');
+  leave(); i += 1; open(); stats();
+}
+function pastePrev() {
+  if (!prevRows.length) { toast('previous image had no boxes'); return; }
+  snapshot(); rows = rows.concat(prevRows.map((r) => ({ ...r, conf: 1 })));
+  sel = -1; save(); paint(); toast(`copied ${plural(prevRows.length)}`);
 }
 function clearBoxes() { if (rows.length) { snapshot(); rows = []; sel = -1; save(); paint(); } }
+function toggleBoxes() { hidden = !hidden; if (hidden) sel = -1; paint(); }
+function jump() {
+  if (!items.length) return;
+  const n = parseInt(prompt(`Go to image (1-${items.length})`, i + 1), 10);
+  if (n >= 1 && n <= items.length) { leave(); i = n - 1; open(); }
+}
 async function reject() {
   if (!items.length) return;
   await api('/api/reject?' + q(), { method: 'POST' });
-  items.splice(i, 1); open();
+  toast('rejected ' + items[i].path);
+  items.splice(i, 1); open(); stats();
+}
+function nudge(dx, dy, resize) {
+  if (sel < 0) return;
+  const r = rows[sel], px = 1 / canvas.width, py = 1 / canvas.height;
+  snapshot();
+  if (resize) {  // grow / shrink from the bottom-right corner
+    r.x2 = Math.min(1, Math.max(r.x1 + px, r.x2 + dx * px));
+    r.y2 = Math.min(1, Math.max(r.y1 + py, r.y2 + dy * py));
+  } else {
+    const mx = Math.max(-r.x1, Math.min(1 - r.x2, dx * px));
+    const my = Math.max(-r.y1, Math.min(1 - r.y2, dy * py));
+    r.x1 += mx; r.x2 += mx; r.y1 += my; r.y2 += my;
+  }
+  r.conf = 1; save(); paint();
 }
 document.onkeydown = (e) => {
-  if (e.target.tagName === 'INPUT') return;
-  if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); }
-  else if (e.key >= '1' && e.key <= '9') setClass(Number(e.key) - 1);
-  else if ((e.key === 'Delete' || e.key === 'Backspace') && sel >= 0) {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  const k = e.key, ctrl = e.ctrlKey || e.metaKey;
+  const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  if ($('help').classList.contains('on')) { $('help').classList.remove('on'); return; }
+  const z = k.toLowerCase() === 'z';
+  if (ctrl && (k === 'y' || (z && e.shiftKey))) { e.preventDefault(); redo(); }
+  else if (ctrl && z) { e.preventDefault(); undo(); }
+  else if (ctrl) return;
+  else if (e.shiftKey && arrows[k] && sel >= 0) {
+    e.preventDefault(); nudge(...arrows[k], e.altKey);
+  }
+  else if (k >= '1' && k <= '9') setClass(Number(k) - 1);
+  else if ((k === 'Delete' || k === 'Backspace') && sel >= 0) {
     e.preventDefault(); snapshot(); rows.splice(sel, 1); sel = -1; save(); paint();
   }
-  else if (e.key === 'Escape') { sel = -1; paint(); }
-  else if (e.key === 'ArrowRight' || e.key === 'k') keep();
-  else if (e.key === 'ArrowLeft') go(-1);
-  else if (e.key === 'x') reject();
-  else if (e.key === 'c') clearBoxes();
+  else if (k === 'Tab') {
+    e.preventDefault();
+    const n = rows.length;
+    if (!n || hidden) return;
+    sel = sel < 0 ? (e.shiftKey ? n - 1 : 0) : (sel + (e.shiftKey ? n - 1 : 1)) % n;
+    pickClass(rows[sel].c); paint();
+  }
+  else if (k === 'Escape') { sel = -1; paint(); }
+  else if (k === 'ArrowRight' || k === 'k' || k === 'Enter') { e.preventDefault(); keep(); }
+  else if (k === 'ArrowLeft') go(-1);
+  else if (k === 'n') go(1);
+  else if (k === 'p') pastePrev();
+  else if (k === 'x') reject();
+  else if (k === 'c') clearBoxes();
+  else if (k === 'h') toggleBoxes();
+  else if (k === 'g') jump();
+  else if (k === '?') $('help').classList.add('on');
 };
 window.onresize = () => { if (img.width) { fit(); paint(); } };
 load();
@@ -392,9 +573,44 @@ def review(args: argparse.Namespace) -> None:
     def classes() -> list[str]:
         return names
 
+    @app.get("/api/sessions")
+    def sessions() -> list[str]:
+        return sorted({p.parent.relative_to(IMAGES).as_posix() for p in all_images()})
+
+    @app.get("/api/stats")
+    def stats() -> dict[str, object]:
+        reviewed = pending = unlabeled = negatives = 0
+        boxes = [0] * len(names)
+        images = all_images()
+        for image in images:
+            path = label_path(image)
+            if bool(meta.get(key(image), {}).get("reviewed")):
+                reviewed += 1
+            elif path.exists():
+                pending += 1
+            else:
+                unlabeled += 1
+                continue
+            rows = read_label_rows(path)
+            negatives += not rows
+            for r in rows:
+                if 0 <= int(r[0]) < len(boxes):
+                    boxes[int(r[0])] += 1
+        return {
+            "total": len(images),
+            "reviewed": reviewed,
+            "pending": pending,
+            "unlabeled": unlabeled,
+            "negatives": negatives,
+            "boxes": boxes,
+        }
+
     @app.get("/api/items")
-    def items(unreviewed: bool = True) -> list[dict[str, object]]:
-        entries = [entry(p) for p in all_images()]
+    def items(unreviewed: bool = True, session: str = "") -> list[dict[str, object]]:
+        images = all_images()
+        if session:
+            images = [p for p in images if p.parent.relative_to(IMAGES).as_posix() == session]
+        entries = [entry(p) for p in images]
         if unreviewed:
             entries = [e for e in entries if not e["reviewed"]]
         # Uncertain auto-labels first, then the rest, then images nobody labeled yet.
